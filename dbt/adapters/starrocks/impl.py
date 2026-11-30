@@ -39,6 +39,7 @@ from typing_extensions import override
 from dbt.adapters.starrocks.column import StarRocksColumn
 from dbt.adapters.starrocks.connections import StarRocksConnectionManager
 from dbt.adapters.starrocks.relation import StarRocksRelation
+from dbt.adapters.starrocks.writer_fence import current_fence, sql_admission, task_is_settled, task_query
 
 
 logger = AdapterLogger("starrocks")
@@ -145,27 +146,42 @@ class StarRocksAdapter(SQLAdapter):
         return False
 
     def _poll_for_complete_task(
-        self, task_id: str, pending_file: Optional[Path] = None, private_backup: bool = False
+        self, task_id: str, pending_file: Optional[Path] = None, private_backup: bool = False,
+        kind: Optional[str] = None,
     ) -> SQLQueryResult:
         """Wait for explicit completion of this task before allowing the next statement."""
-        poll_sql = POLL_TASK_TEMPLATE.format(task_id=task_id)
+        fence = current_fence()
+        poll_sql = task_query(task_id) if fence else POLL_TASK_TEMPLATE.format(task_id=task_id)
+        base_execute = super().execute
+
+        def inspect(sql):
+            return base_execute(sql=sql, fetch=True)[1]
+
         connection = self.connections.get_if_exists()
         credentials = self.config.credentials
         poll_timeout = max(MIN_ASYNC_POLL_SECONDS, (credentials.async_query_timeout or 0) + 60)
+        if fence:
+            poll_timeout = min((credentials.async_query_timeout or 0) + 60, fence.deadline - time.time())
         deadline = time.monotonic() + poll_timeout
+        unavailable_since = None
         attempt = 1
         detail = "task status unavailable"
 
         while time.monotonic() < deadline:
+            if fence and unavailable_since is not None and time.monotonic() >= unavailable_since + 75:
+                break
             try:
                 self.connections.open(connection)
-                response, rows = super().execute(sql=poll_sql, fetch=True, limit=1)
+                response, rows = base_execute(sql=poll_sql, fetch=True, limit=None if fence else 1)
+                settled = not fence or task_is_settled(rows, kind, inspect)
             except Exception as error:
                 if not self._is_transient_poll_error(error):
                     raise dbt.exceptions.DbtRuntimeError(
                         f"StarRocks task [{task_id}] unresolved: status poll failed: {error}"
                     ) from error
                 detail = f"transient status poll error: {error}"
+                if unavailable_since is None:
+                    unavailable_since = time.monotonic()
             else:
                 if response.code != "SUCCESS":
                     raise dbt.exceptions.DbtRuntimeError(
@@ -173,6 +189,10 @@ class StarRocksAdapter(SQLAdapter):
                     )
                 row = rows[0] if rows else {}
                 status = row.get("STATE")
+                if status in {"PENDING", "RUNNING"}:
+                    unavailable_since = None
+                elif unavailable_since is None:
+                    unavailable_since = time.monotonic()
                 detail = (
                     f"state={status}, progress={row.get('PROGRESS', 'unknown')}"
                     if status else "task status missing"
@@ -183,7 +203,9 @@ class StarRocksAdapter(SQLAdapter):
                     raise dbt.exceptions.DbtRuntimeError(
                         f"StarRocks task [{task_id}] unresolved: unexpected ETL state [{status}]"
                     )
-                if status in {"SUCCESS", "FAILED"}:
+                if status in {"SUCCESS", "FAILED"} and settled:
+                    if fence:
+                        fence.finish(task_id)
                     if pending_file is not None:
                         pending_file.unlink()
                     if status == "FAILED":
@@ -194,13 +216,18 @@ class StarRocksAdapter(SQLAdapter):
                         )
                     logger.info(f"Task [{task_id}] finished with status [{status}]")
                     return response, rows
+                if status in {"SUCCESS", "FAILED"}:
+                    detail = f"state={status}, transaction settlement unverified"
 
             self.connections.close(connection)
+            next_deadline = deadline
+            if fence and unavailable_since is not None:
+                next_deadline = min(deadline, unavailable_since + 75)
             delay = min(
                 self._compute_poll_delay(
                     attempt, credentials.poll_interval, credentials.poll_factor, credentials.poll_max_delay
                 ),
-                deadline - time.monotonic(),
+                next_deadline - time.monotonic(),
             )
             if delay <= 0:
                 break
@@ -208,8 +235,9 @@ class StarRocksAdapter(SQLAdapter):
             time.sleep(delay)
             attempt += 1
 
+        elapsed_limit = f" after {poll_timeout}s" if not fence else ""
         raise dbt.exceptions.DbtRuntimeError(
-            f"StarRocks task [{task_id}] unresolved after {poll_timeout}s: {detail}. "
+            f"StarRocks task [{task_id}] unresolved{elapsed_limit}: {detail}. "
             "Check the server-side task before retrying or cleaning up."
         )
 
@@ -234,6 +262,8 @@ class StarRocksAdapter(SQLAdapter):
             sql=sql,
         )
 
+        fence = current_fence()
+        kind = sql_admission(_submit_sql)[0] if fence else None
         _connection = self.connections.get_if_exists()
         # A retry in a second dbt process needs evidence even if the first is killed.
         pending_dir = os.environ.get("DBT_STARROCKS_PENDING_TASK_DIR")
@@ -250,14 +280,27 @@ class StarRocksAdapter(SQLAdapter):
                     sql=_submit_sql, auto_begin=auto_begin, fetch=fetch, limit=limit
                 )
             except Exception as error:
+                if fence:
+                    fence.drain()
                 raise dbt.exceptions.DbtRuntimeError(
                     f"StarRocks task [{_task_id}] unresolved: submission failed: {error}"
                 ) from error
             if response.code != "SUCCESS":
+                if fence:
+                    fence.drain()
                 raise dbt.exceptions.DbtRuntimeError(
                     f"StarRocks task [{_task_id}] unresolved: submit returned [{response.code}]"
                 )
-            return self._poll_for_complete_task(_task_id, pending_file, bool(PRIVATE_BACKUP_CTAS.match(sql)))
+            try:
+                if fence:
+                    return self._poll_for_complete_task(_task_id, pending_file, kind == "private-ctas", kind)
+                return self._poll_for_complete_task(_task_id, pending_file, bool(PRIVATE_BACKUP_CTAS.match(sql)))
+            except Exception:
+                # A positively settled FAILED task has already cleared its
+                # marker and may qualify for the existing isolated retry.
+                if fence and pending_file is not None and pending_file.exists():
+                    fence.drain()
+                raise
         finally:
             if _connection and _connection.name in self._running_tasks:
                 del self._running_tasks[_connection.name]
@@ -294,9 +337,10 @@ class StarRocksAdapter(SQLAdapter):
     def cancel_open_connections(self):
         """Cancel all running tasks when dbt is interrupted."""
         logger.warning(f"Canceling {len(self._running_tasks)} running StarRocks tasks...")
-        for conn_name, task_id in list(self._running_tasks.items()):
-            logger.warning(f"Canceling task [{task_id}] on connection [{conn_name}]")
-            self._cancel_task(task_id)
+        if current_fence() is None:
+            for conn_name, task_id in list(self._running_tasks.items()):
+                logger.warning(f"Canceling task [{task_id}] on connection [{conn_name}]")
+                self._cancel_task(task_id)
         return super().cancel_open_connections()
 
     @classmethod

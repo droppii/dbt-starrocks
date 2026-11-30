@@ -41,7 +41,7 @@ with open(os.path.join(this_directory, "README.md"), encoding='utf-8') as f:
 
 package_name = "dbt-starrocks-droppii"
 # make sure this always matches dbt/adapters/starrocks/__version__.py
-package_version = "1.12.3"
+package_version = "1.12.4"
 description = """The Starrocks adapter plugin for dbt"""
 
 
@@ -59,6 +59,7 @@ setup(
     install_requires=[
         "dbt-core>=1.9.0",
         "mysql-connector-python>=8.1",
+        "sqlparse>=0.3.0",
     ],
     zip_safe=False,
     classifiers=[

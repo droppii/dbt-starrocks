@@ -39,7 +39,7 @@ class TestAsyncTaskLifecycle(TestCase):
         stack.enter_context(patch.object(SQLAdapter, "execute", self.execute_sql))
         stack.enter_context(patch.object(impl, "logger"))
         stack.enter_context(patch.object(impl, "time", SimpleNamespace(
-            monotonic=lambda: self.clock.now, sleep=self.sleep
+            monotonic=lambda: self.clock.now, time=lambda: self.clock.now, sleep=self.sleep
         )))
         self.pending = Path(stack.enter_context(TemporaryDirectory()))
         stack.enter_context(patch.dict("os.environ", {"DBT_STARROCKS_PENDING_TASK_DIR": str(self.pending)}))
@@ -124,6 +124,53 @@ class TestAsyncTaskLifecycle(TestCase):
         task_id = self.assert_single_submission()
         self.assertTrue((self.pending / task_id).exists())
         self.assertEqual(self.clock.now, 1800)
+
+    def test_fenced_missing_status_is_bounded_and_stops_new_admissions(self):
+        fence = Mock(deadline=120)
+        with patch.object(impl, "current_fence", return_value=fence):
+            with self.assertRaisesRegex(DbtRuntimeError, "task status missing"):
+                self.adapter.execute("create table `marts`.`sample` as select 1")
+        self.assertEqual(self.clock.now, 75)
+        self.assertEqual(len(list(self.pending.iterdir())), 1)
+        fence.drain.assert_called_once()
+        fence.finish.assert_not_called()
+
+    def test_fenced_poll_respects_remaining_airflow_budget(self):
+        fence = Mock(deadline=12)
+        with patch.object(impl, "current_fence", return_value=fence):
+            with self.assertRaisesRegex(DbtRuntimeError, "task status missing"):
+                self.adapter.execute("create table `marts`.`sample` as select 1")
+        self.assertEqual(self.clock.now, 12)
+
+    def test_fenced_poll_resumes_normal_budget_when_status_returns(self):
+        fence = Mock(deadline=250)
+
+        def execute(adapter, sql, **kwargs):
+            if "information_schema.task_runs" in sql:
+                if self.clock.now == 0:
+                    return self.poll_result()
+                if self.clock.now < 100:
+                    return self.poll_result("RUNNING")
+                return self.poll_result("SUCCESS")
+            return self.response, []
+
+        def settled(rows, kind, query):
+            return bool(rows) and rows[0]["STATE"] == "SUCCESS"
+
+        with patch.object(impl, "current_fence", return_value=fence), patch.object(
+            impl, "task_is_settled", side_effect=settled
+        ), patch.object(SQLAdapter, "execute", execute):
+            self.adapter.execute("create table `marts`.`sample` as select 1")
+        self.assertGreaterEqual(self.clock.now, 100)
+        fence.finish.assert_called_once()
+        fence.drain.assert_not_called()
+
+    def test_fenced_shutdown_keeps_exact_task_history(self):
+        self.adapter._running_tasks["sample"] = "a" * 32
+        with patch.object(impl, "current_fence", return_value=Mock()):
+            with patch.object(SQLAdapter, "cancel_open_connections"):
+                self.adapter.cancel_open_connections()
+        self.assertEqual(self.sql, [])
 
     def test_permission_error_is_not_retried(self):
         self.poll.side_effect = DbtRuntimeError("Access denied")

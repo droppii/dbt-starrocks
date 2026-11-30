@@ -16,6 +16,7 @@
 from contextlib import contextmanager
 import os
 import re
+import time
 from pathlib import Path
 
 import mysql.connector
@@ -33,6 +34,8 @@ from dbt.adapters.contracts.connection import (
 from dbt.adapters.sql import SQLConnectionManager
 from dbt.adapters.events.logging import AdapterLogger
 from typing import Optional, Union
+
+from dbt.adapters.starrocks.writer_fence import FENCE_ENV, current_fence, WriterFenceError, sql_admission
 
 logger = AdapterLogger("starrocks")
 
@@ -189,6 +192,8 @@ class StarRocksConnectionManager(SQLConnectionManager):
                   "password": credentials.password, "database": credentials.catalog + "." + credentials.schema, "auth_plugin":credentials.auth_plugin}
 
         kwargs["buffered"] = True
+        if FENCE_ENV in os.environ:
+            kwargs.update(connection_timeout=5, read_timeout=20, write_timeout=5)
 
         if credentials.port:
             kwargs["port"] = credentials.port
@@ -200,6 +205,10 @@ class StarRocksConnectionManager(SQLConnectionManager):
             connection.handle = mysql.connector.connect(**kwargs)
             connection.state = 'open'
         except mysql.connector.Error:
+            if FENCE_ENV in os.environ:
+                # This profile targets an existing database. The fallback below
+                # would issue DDL outside the normal SQL admission path.
+                raise
 
             try:
                 logger.debug("Failed connection without supplying the `database`. "
@@ -254,20 +263,33 @@ class StarRocksConnectionManager(SQLConnectionManager):
         return connection
 
     def add_query(self, sql, *args, **kwargs):
-        if not os.environ.get("DBT_STARROCKS_WRITE_EVIDENCE_DIR"):
+        evidence_enabled = os.environ.get("DBT_STARROCKS_WRITE_EVIDENCE_DIR")
+        fence = current_fence()
+        if not evidence_enabled and fence is None:
             return super().add_query(sql, *args, **kwargs)
-
         statement = " ".join(_DBT_SQL_COMMENT.sub("", sql, count=1).split())
         list_relations = _LIST_RELATIONS.fullmatch(statement)
-        if not list_relations and statement.lower() != _LIST_SCHEMAS:
+        if evidence_enabled and not list_relations and statement.lower() != _LIST_SCHEMAS:
             # Latch before sending any statement outside the exact startup allowlist.
             _write_evidence("write-possible")
+
+        identity = None
+        kind = None
+        if fence is not None:
+            if time.time() >= fence.deadline:
+                raise WriterFenceError("StarRocks writer admission deadline reached")
+            kind, task_name, primary_table = sql_admission(_DBT_SQL_COMMENT.sub("", sql, count=1))
+            if kind:
+                identity = fence.begin(kind, identity=task_name, primary_table=primary_table)
         try:
-            return super().add_query(sql, *args, **kwargs)
+            result = super().add_query(sql, *args, **kwargs)
         except dbt_common.exceptions.DbtDatabaseError as exc:
-            if list_relations and "planner use long time" in str(exc).lower():
+            if evidence_enabled and list_relations and "planner use long time" in str(exc).lower():
                 _write_evidence("catalog-planner-failed")
             raise
+        if identity is not None and kind == "sync":
+            fence.finish(identity)
+        return result
 
     @classmethod
     def get_credentials(cls, credentials):
