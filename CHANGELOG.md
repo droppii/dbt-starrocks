@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.12.4]
+### Added
+- Support opt-in durable write admission and exact task/transaction reconciliation for scheduled Droppii marts.
+- Add the opt-in `swap` table replacement strategy for internal tables.
+
 ## [1.12.3] - 2026-11-24
 
 ### Fixed
