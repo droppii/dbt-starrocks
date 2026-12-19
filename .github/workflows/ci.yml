@@ -5,6 +5,14 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    # A pull request that changes only documentation runs nothing here.
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - 'LICENSE'
+      - 'CODEOWNERS'
+      - '.github/CODEOWNERS'
+      - 'docs/CODEOWNERS'
   workflow_dispatch:
 
 jobs:
